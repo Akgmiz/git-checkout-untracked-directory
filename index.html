@@ -118,7 +118,7 @@
   <div class="summary">
     <dl>
       <dt>What breaks</dt>
-      <dd><code>git checkout -- &lt;path&gt;</code>, <code>git restore &lt;path&gt;</code>, <code>git stash push</code></dd>
+      <dd><code>git checkout -- &lt;path&gt;</code>, <code>git restore &lt;path&gt;</code>, <code>git checkout &lt;commit&gt; -- &lt;path&gt;</code>, <code>git stash push</code></dd>
       <dt>What happens</dt>
       <dd>A directory of untracked files is deleted, silently, exit status 0</dd>
       <dt>What is lost</dt>
@@ -205,8 +205,9 @@ git checkout -- filler; cat filler/notes.txt</code></pre>
     <li>The new tests fail when the source change is reverted and the tests are
     kept, so they test the fix and not the setup around it.</li>
     <li>32 test suites covering checkout, reset, read-tree, merge, stash,
-    submodules and sparse checkout: 1060 tests, 0 failures. The patch applies to
-    a fresh clone of <code>2b8f67c</code> (git 2.98-rc2) and builds there.</li>
+    submodules and sparse checkout: 1060 tests, 0 failures, with t1092, the
+    sparse-checkout compatibility suite, included. The patch applies to a fresh
+    clone of <code>2b8f67c</code> (git 2.98-rc2) and builds there.</li>
   </ul>
 
   <h2>What the fix does</h2>
@@ -243,15 +244,16 @@ git checkout -- filler; cat filler/notes.txt</code></pre>
   <code>git reset --hard</code>, <code>git checkout -f</code>, and
   <code>git checkout-index -f</code>.</p>
 
-  <p>Two more cases lose the same files and are deliberately not fixed:</p>
+  <p><code>git checkout &lt;commit&gt; -- &lt;path&gt;</code> is covered as well. It
+  reads the commit's tree into the index before it writes the file, so the paths
+  matched in the index are recorded before that read and carried into the file
+  write: a path recorded there is part of the transition, a path that is not is
+  the user's, and the checkout refuses. Tracked content still checks out; untracked
+  content in the way stops it.</p>
+
+  <p>One case still loses the same files and is deliberately not fixed:</p>
 
   <ul>
-    <li><code>git checkout &lt;commit&gt; -- &lt;path&gt;</code> still replaces the
-    directory wholesale. It reads the commit's tree into the index before it
-    writes the file, so by the time the file is written the old index entries
-    inside the directory are gone and its contents can no longer be told apart
-    from tracked ones. Making that safe means carrying the pre-checkout index into
-    the function that writes files, which is a design change rather than a fix.</li>
     <li><code>git stash push</code> still loses them, because it runs
     <code>reset --hard</code> internally. A version that protects the directory was
     built and works, but it breaks a test that asserts today's behaviour, so

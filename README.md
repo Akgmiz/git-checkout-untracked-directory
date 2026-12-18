@@ -52,7 +52,10 @@ It refuses only when the directory holds something that was never added. Before
 removing a directory it looks inside:
 
 - a path in the index is part of the transition being checked out, so it is not
-  a loss;
+  a loss. `git checkout <commit> -- <path>` reads the tree into the index before
+  it writes the file, so the matched paths are recorded before that read and
+  carried into the file write; a path recorded there counts as part of the
+  transition too;
 - an ignored path is not a loss either, which is the rule the merge machinery
   already applies when it removes a directory;
 - a directory holding a `.git` is a submodule worktree or a repository of your
@@ -70,13 +73,8 @@ The patch leaves them alone:
 - `git checkout -f`
 - `git checkout-index -f`
 
-Two more cases lose the same files and are not fixed here:
+One case still loses the same files and is not fixed here:
 
-- `git checkout <commit> -- <path>` still replaces the directory wholesale. The
-  tree is read into the index before the file is written, so by then the old
-  index entries inside the directory are gone and its contents cannot be told
-  apart from tracked ones. Fixing it needs the pre-checkout index carried into
-  `checkout_entry()`, which is a design change rather than a patch.
 - `git stash push` still loses them, because it runs `reset --hard` internally.
   A protecting version was built and works, but it breaks a test that asserts
   today's behaviour (t3903.133), so whether stash should stop and report is the
@@ -95,7 +93,8 @@ the two cases left out: [`reasoning.md`](reasoning.md).
 ## Verification
 
 - 32 test suites covering checkout, reset, read-tree, merge, stash, submodules
-  and sparse checkout: 1060 tests, 0 failures.
+  and sparse checkout: 1060 tests, 0 failures, with t1092, the sparse-checkout
+  compatibility suite, included.
 - The new behaviour tests fail when the source change is reverted and the tests
   are kept, so they test the fix and not the setup.
 - The patch applies to a fresh clone of `2b8f67c`, builds, and passes `t7201`

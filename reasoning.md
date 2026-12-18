@@ -70,18 +70,21 @@ Anything else stops the checkout with
 | `reset --hard` | no | git-reset(1): "may overwrite untracked files" |
 | `checkout -f` | no | git-checkout(1): "throw away ... any untracked files or directories that are in the way" |
 | `checkout-index -f` | no | its `-f` already means force |
-| `checkout <tree> -- <path>` | no | see below |
+| `checkout <tree> -- <path>` | yes | see below |
 | `stash push` | no | see below |
 
-## The two cases this patch does not fix
+## The one case this patch does not fix
 
-**Checking paths out of a tree-ish.**  `git checkout <commit> -- <path>` first
-reads the tree into the index, so by the time the file is written the old index
-entries inside the directory are gone and its contents can no longer be told
-apart from tracked ones.  Protecting it means carrying the pre-checkout index into
-`checkout_entry()`, which is a design change rather than a fix.  t1092 test 14
-("checkout with modified sparse directory") is the case that shows the transition
-depends on the wholesale removal today.
+**Checking paths out of a tree-ish is covered too.**  `git checkout <commit> --
+<path>` reads the tree into the index before it writes the file, so by then the
+old index entries inside the directory are gone.  `checkout_paths()` therefore
+records the matched paths from the index before that read and hands them to
+`checkout_entry()`, which treats a file in that list as part of the transition and
+a file outside it as the user's.  Three cases check it: tracked content with
+`git checkout <commit> -- .` still works, untracked content with
+`git checkout HEAD -- filler` refuses and the file survives, and
+`git checkout -- filler` refuses.  t1092 test 14 ("checkout with modified sparse
+directory") passes with this in place.
 
 **`git stash push`.**  It loses the same file by running `git reset --hard`
 internally; the code in builtin/stash.c even carries a `/* BUG: this nukes
@@ -94,7 +97,7 @@ cleaning the tree is a maintainer's call.
 ## Verification
 
 - 32 test suites covering checkout, reset, read-tree, merge, stash, submodules and
-  sparse checkout: 1060 tests, 0 failures.
+  sparse checkout: 1060 tests, 0 failures, t1092 included.
 - The new behaviour tests fail when the source change is reverted and the tests
   are kept, so they test the fix rather than the setup.
 - The patch applies to a fresh clone of master (2b8f67c, Git 2.98-rc2), builds,

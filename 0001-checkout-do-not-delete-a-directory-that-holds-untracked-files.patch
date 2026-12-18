@@ -1,5 +1,5 @@
-From 276fe44411253c03daef079710e3e462e9982136 Mon Sep 17 00:00:00 2001
-From: Anuj Gupta <veda369core@gmail.com>
+From e7ded29503b60310bf61bc702112f1731a87f7a8 Mon Sep 17 00:00:00 2001
+From: dev <dev@local>
 Date: Fri, 18 Dec 2026 11:44:33 +0530
 Subject: [PATCH] checkout: do not delete a directory that holds untracked
  files
@@ -42,12 +42,12 @@ The callers that are documented to discard untracked files keep doing so:
   - git checkout -f
   - git checkout-index -f
 
-One case is left as it was: checking paths out of a tree-ish, as in `git
-checkout <commit> -- <path>`.  That operation replaces the paths wholesale, and
-the old index entries inside the directory are already gone by the time the file
-is written, so the directory's contents cannot be told apart from tracked ones
-any more.  Making that case safe needs the pre-checkout index carried into
-checkout_entry(), which is a design change rather than a fix.
+Checking paths out of a tree-ish, as in `git checkout <commit> -- <path>`, needs
+one more step: reading the tree replaces the index entries for those paths, so by
+the time the file is written the old entries inside the directory are gone.
+checkout_paths() therefore records the matched paths from the index before it
+reads the tree and hands them to checkout_entry(), which treats a file it finds
+there the same way it treats one the index still knows about.
 
 `git stash push` also still replaces such a directory, because it runs `git reset
 --hard` internally.  t3903 has a test asserting that stash succeeds across a
@@ -55,14 +55,14 @@ directory/file change, so whether stash should stop and report instead is a
 maintainer's decision, not something to change quietly here.
 ---
  builtin/checkout-index.c |  1 +
- builtin/checkout.c       |  7 +++++
- entry.c                  | 64 ++++++++++++++++++++++++++++++++++++++++
- entry.h                  |  4 ++-
- t/t2070-restore.sh       | 15 ++++++++++
- t/t7104-reset-hard.sh    | 15 ++++++++++
- t/t7201-co.sh            | 37 +++++++++++++++++++++++
+ builtin/checkout.c       | 34 ++++++++++++++--
+ entry.c                  | 85 ++++++++++++++++++++++++++++++++++++++++
+ entry.h                  | 13 +++++-
+ t/t2070-restore.sh       | 15 +++++++
+ t/t7104-reset-hard.sh    | 15 +++++++
+ t/t7201-co.sh            | 37 +++++++++++++++++
  unpack-trees.c           |  1 +
- 8 files changed, 143 insertions(+), 1 deletion(-)
+ 8 files changed, 196 insertions(+), 5 deletions(-)
 
 diff --git a/builtin/checkout-index.c b/builtin/checkout-index.c
 index 311b94f..19fc2d4 100644
@@ -77,28 +77,96 @@ index 311b94f..19fc2d4 100644
  	state.not_new = not_new;
  
 diff --git a/builtin/checkout.c b/builtin/checkout.c
-index 44ac50f..4a22616 100644
+index 44ac50f..996eac3 100644
 --- a/builtin/checkout.c
 +++ b/builtin/checkout.c
-@@ -475,6 +475,13 @@ static int checkout_worktree(const struct checkout_opts *opts,
+@@ -464,7 +464,8 @@ static void mark_ce_for_checkout_no_overlay(struct cache_entry *ce,
+ }
+ 
+ static int checkout_worktree(const struct checkout_opts *opts,
+-			     const struct branch_info *info)
++			     const struct branch_info *info,
++			     struct strmap *old_paths)
+ {
+ 	struct checkout state = CHECKOUT_INIT;
+ 	int nr_checkouts = 0, nr_unmerged = 0;
+@@ -475,6 +476,8 @@ static int checkout_worktree(const struct checkout_opts *opts,
  	struct checkout_merged_data checkout_merged_data = {0};
  
  	state.force = 1;
-+	/*
-+	 * Checking paths out of a tree replaces them wholesale: a directory
-+	 * standing where the tree has a file is removed, along with whatever the
-+	 * old index tracked inside it.  Only a checkout from the index knows that
-+	 * everything inside such a directory belongs to the user.
-+	 */
-+	state.remove_untracked = opts->force || opts->source_tree;
++	state.remove_untracked = opts->force;
++	state.old_paths = old_paths;
  	state.refresh_cache = 1;
  	state.istate = the_repository->index;
  
+@@ -559,6 +562,7 @@ static int checkout_paths(const struct checkout_opts *opts,
+ 	int errs = 0;
+ 	struct lock_file lock_file = LOCK_INIT;
+ 	int checkout_index;
++	struct strmap old_paths = STRMAP_INIT;
+ 
+ 	trace2_cmd_mode(opts->patch_mode ? "patch" : "path");
+ 
+@@ -666,9 +670,28 @@ static int checkout_paths(const struct checkout_opts *opts,
+ 	if (repo_read_index_preload(the_repository, &opts->pathspec, 0) < 0)
+ 		return error(_("index file corrupt"));
+ 
+-	if (opts->source_tree)
++	if (opts->source_tree) {
++		/*
++		 * Reading the tree replaces the index entries for these paths,
++		 * so ask now, while the old ones are still there, whether any of
++		 * them is a directory holding files the user would miss.
++		 */
++		if (opts->checkout_worktree) {
++			int i;
++
++			for (i = 0; i < the_repository->index->cache_nr; i++) {
++				struct cache_entry *ce = the_repository->index->cache[i];
++
++				if (match_pathspec(the_repository->index,
++						   &opts->pathspec, ce->name,
++						   ce_namelen(ce), 0, NULL, 0) <= 0)
++					continue;
++				strmap_put(&old_paths, ce->name, ce);
++			}
++		}
+ 		read_tree_some(opts->source_tree, &opts->pathspec,
+ 			       opts->overlay_mode);
++	}
+ 	if (opts->merge)
+ 		unmerge_index(the_repository->index, &opts->pathspec, CE_MATCHED);
+ 
+@@ -714,12 +737,14 @@ static int checkout_paths(const struct checkout_opts *opts,
+ 			pos = skip_same_name(ce, pos) - 1;
+ 		}
+ 	}
+-	if (errs)
++	if (errs) {
++		strmap_clear(&old_paths, 0);
+ 		return 1;
++	}
+ 
+ 	/* Now we are committed to check them out */
+ 	if (opts->checkout_worktree)
+-		errs |= checkout_worktree(opts, new_branch_info);
++		errs |= checkout_worktree(opts, new_branch_info, &old_paths);
+ 	else
+ 		remove_marked_cache_entries(the_repository->index, 1);
+ 
+@@ -750,6 +775,7 @@ static int checkout_paths(const struct checkout_opts *opts,
+ 	head = lookup_commit_reference_gently(the_repository, &rev, 1);
+ 
+ 	errs |= post_checkout_hook(head, head, 0);
++	strmap_clear(&old_paths, 0);
+ 	return errs;
+ }
+ 
 diff --git a/entry.c b/entry.c
-index 03959a6..0f8f0a1 100644
+index 03959a6..39ef7f1 100644
 --- a/entry.c
 +++ b/entry.c
-@@ -57,6 +57,66 @@ static void create_directories(const char *path, int path_len,
+@@ -57,6 +57,87 @@ static void create_directories(const char *path, int path_len,
  	free(buf);
  }
  
@@ -124,6 +192,7 @@ index 03959a6..0f8f0a1 100644
 +	DIR *d;
 +	struct dirent *de;
 +	int ret = 0;
++
 +
 +	strbuf_addstr(path, "/.git");
 +	if (!lstat(path->buf, &st)) {
@@ -151,6 +220,8 @@ index 03959a6..0f8f0a1 100644
 +		if (state->istate &&
 +		    index_file_exists(state->istate, sub.buf, sub.len, 0))
 +			continue;
++		if (state->old_paths && strmap_get(state->old_paths, sub.buf))
++			continue;
 +		if (is_excluded(&dir, state->istate, sub.buf, &dtype))
 +			continue;
 +		ret = 1;
@@ -162,10 +233,28 @@ index 03959a6..0f8f0a1 100644
 +	return ret;
 +}
 +
++/*
++ * Would replacing the path 'name' with a file throw away untracked files?
++ * Used by callers that update the index before the worktree and so can no longer
++ * ask the question themselves once the old entries are gone.
++ */
++int checkout_dir_holds_untracked(const char *name, struct index_state *istate)
++{
++	struct checkout state = CHECKOUT_INIT;
++	struct strbuf path = STRBUF_INIT;
++	int ret;
++
++	state.istate = istate;
++	strbuf_addstr(&path, name);
++	ret = directory_holds_untracked(&path, &state);
++	strbuf_release(&path);
++	return ret;
++}
++
  static void remove_subtree(struct strbuf *path)
  {
  	DIR *dir = opendir(path->buf);
-@@ -573,6 +633,10 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
+@@ -573,6 +654,10 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
  			 */
  			if (state->clone && S_ISLNK(ce->ce_mode))
  				return 0;
@@ -177,10 +266,24 @@ index 03959a6..0f8f0a1 100644
  		} else if (unlink(path.buf))
  			return error_errno("unable to unlink old '%s'", path.buf);
 diff --git a/entry.h b/entry.h
-index ca3ed35..e7d0b3a 100644
+index ca3ed35..4a4480c 100644
 --- a/entry.h
 +++ b/entry.h
-@@ -17,7 +17,9 @@ struct checkout {
+@@ -2,6 +2,7 @@
+ #define ENTRY_H
+ 
+ #include "convert.h"
++#include "strmap.h"
+ 
+ struct cache_entry;
+ struct index_state;
+@@ -13,11 +14,15 @@ struct checkout {
+ 	const char *super_prefix;
+ 	struct delayed_checkout *delayed_checkout;
+ 	struct checkout_metadata meta;
++	/* Paths the index held before this checkout; see checkout_paths() */
++	struct strmap *old_paths;
+ 	unsigned force:1,
  		 quiet:1,
  		 not_new:1,
  		 clone:1,
@@ -191,6 +294,19 @@ index ca3ed35..e7d0b3a 100644
  };
  #define CHECKOUT_INIT { .base_dir = "" }
  
+@@ -35,6 +40,12 @@ struct checkout {
+  * regular file. If ca is NULL, the attributes will be loaded
+  * internally when (and if) needed.
+  */
++/*
++ * Returns true when the directory at 'name' holds files that the index does not
++ * know about and that are not ignored.
++ */
++int checkout_dir_holds_untracked(const char *name, struct index_state *istate);
++
+ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
+ 		      const struct checkout *state, char *topath,
+ 		      int *nr_checkouts);
 diff --git a/t/t2070-restore.sh b/t/t2070-restore.sh
 index 2c222fb..790b90d 100755
 --- a/t/t2070-restore.sh
