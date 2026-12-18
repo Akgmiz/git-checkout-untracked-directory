@@ -1,3 +1,6 @@
+**Silent Failures**  
+by Anuj Gupta
+
 # git checkout deletes a directory of untracked files, and exits 0
 
 A tracked file is missing from the working tree, and a directory has taken its
