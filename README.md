@@ -19,6 +19,8 @@ This repository holds a patch that makes `git checkout -- <path>` and
 `git restore` refuse instead, the script that shows the loss on any git, and a
 note on where in git the fix belongs.
 
+The same writeup, with the other defects it came out of, is on the blog: https://small-defects.blogspot.com/2026/12/small-defects-outsized-consequences.html
+
 ## Reproduce it
 
 Three commands, on any git:
