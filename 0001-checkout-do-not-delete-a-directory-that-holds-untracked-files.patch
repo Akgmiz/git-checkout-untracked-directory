@@ -1,0 +1,302 @@
+From 276fe44411253c03daef079710e3e462e9982136 Mon Sep 17 00:00:00 2001
+From: Anuj Gupta <veda369core@gmail.com>
+Date: Fri, 18 Dec 2026 11:44:33 +0530
+Subject: [PATCH] checkout: do not delete a directory that holds untracked
+ files
+
+When a tracked file is missing from the working tree and a directory has taken
+its place, checking the path out again replaces the directory, and everything
+inside it, with the file.  `git checkout -- <path>` does that without being
+asked, and the directory may hold files that were never added:
+
+    $ git init -q repo && cd repo
+    $ echo one >filler && git add filler && git commit -qm one
+    $ rm filler && mkdir filler && echo notes >filler/notes.txt
+    $ git checkout -- filler
+    $ cat filler/notes.txt
+    cat: filler/notes.txt: No such file or directory
+
+Nothing is printed, and the file is not recoverable through git, because it was
+never in the index or in a commit.
+
+The path is in the index and in the tree, so the merge machinery has no reason to
+look inside the directory: it sees a file that has to be written and marks the
+entry for update.  checkout_entry() then finds a directory where it wants to
+write a file and, since every caller sets state.force, removes the whole
+directory without asking what is in it.  The check that normally guards this,
+verify_clean_subdirectory(), only runs for paths that leave the index, and this
+path never does.
+
+Give checkout_entry() a second bit next to force: force says "overwrite what is
+in the way", remove_untracked says "even if it is not ours".  Before removing a
+directory it now looks inside: paths that the index knows about are part of
+whatever transition is being checked out, paths that are ignored follow the same
+rule the merge machinery already applies, and a directory holding a .git is left
+to the submodule code.  Anything else stops the checkout:
+
+    error: cannot create file 'filler': a directory with untracked files is in the way
+
+The callers that are documented to discard untracked files keep doing so:
+
+  - reset --hard, which unpacks with UNPACK_RESET_OVERWRITE_UNTRACKED
+  - git checkout -f
+  - git checkout-index -f
+
+One case is left as it was: checking paths out of a tree-ish, as in `git
+checkout <commit> -- <path>`.  That operation replaces the paths wholesale, and
+the old index entries inside the directory are already gone by the time the file
+is written, so the directory's contents cannot be told apart from tracked ones
+any more.  Making that case safe needs the pre-checkout index carried into
+checkout_entry(), which is a design change rather than a fix.
+
+`git stash push` also still replaces such a directory, because it runs `git reset
+--hard` internally.  t3903 has a test asserting that stash succeeds across a
+directory/file change, so whether stash should stop and report instead is a
+maintainer's decision, not something to change quietly here.
+---
+ builtin/checkout-index.c |  1 +
+ builtin/checkout.c       |  7 +++++
+ entry.c                  | 64 ++++++++++++++++++++++++++++++++++++++++
+ entry.h                  |  4 ++-
+ t/t2070-restore.sh       | 15 ++++++++++
+ t/t7104-reset-hard.sh    | 15 ++++++++++
+ t/t7201-co.sh            | 37 +++++++++++++++++++++++
+ unpack-trees.c           |  1 +
+ 8 files changed, 143 insertions(+), 1 deletion(-)
+
+diff --git a/builtin/checkout-index.c b/builtin/checkout-index.c
+index 311b94f..19fc2d4 100644
+--- a/builtin/checkout-index.c
++++ b/builtin/checkout-index.c
+@@ -267,6 +267,7 @@ int cmd_checkout_index(int argc,
+ 			builtin_checkout_index_usage, 0);
+ 	state.istate = repo->index;
+ 	state.force = force;
++	state.remove_untracked = force;
+ 	state.quiet = quiet;
+ 	state.not_new = not_new;
+ 
+diff --git a/builtin/checkout.c b/builtin/checkout.c
+index 44ac50f..4a22616 100644
+--- a/builtin/checkout.c
++++ b/builtin/checkout.c
+@@ -475,6 +475,13 @@ static int checkout_worktree(const struct checkout_opts *opts,
+ 	struct checkout_merged_data checkout_merged_data = {0};
+ 
+ 	state.force = 1;
++	/*
++	 * Checking paths out of a tree replaces them wholesale: a directory
++	 * standing where the tree has a file is removed, along with whatever the
++	 * old index tracked inside it.  Only a checkout from the index knows that
++	 * everything inside such a directory belongs to the user.
++	 */
++	state.remove_untracked = opts->force || opts->source_tree;
+ 	state.refresh_cache = 1;
+ 	state.istate = the_repository->index;
+ 
+diff --git a/entry.c b/entry.c
+index 03959a6..0f8f0a1 100644
+--- a/entry.c
++++ b/entry.c
+@@ -57,6 +57,66 @@ static void create_directories(const char *path, int path_len,
+ 	free(buf);
+ }
+ 
++/*
++ * Does the directory at 'path' hold anything the user would miss?  Asked before
++ * replacing such a directory with a file: a checkout may overwrite tracked
++ * content, but it may not throw away files that were never added.
++ *
++ * Paths that are in the index are not a loss; they are part of whatever
++ * transition is being checked out.  Ignored paths are not a loss either, which is
++ * the same rule the merge machinery applies to paths it removes.
++ *
++ * A .git inside the directory means a submodule worktree, or a repository the
++ * user created there.  Removing that is the submodule machinery's decision, not
++ * ours, so it is left alone here.
++ */
++static int directory_holds_untracked(struct strbuf *path,
++				     const struct checkout *state)
++{
++	struct dir_struct dir = DIR_INIT;
++	struct strbuf sub = STRBUF_INIT;
++	struct stat st;
++	DIR *d;
++	struct dirent *de;
++	int ret = 0;
++
++	strbuf_addstr(path, "/.git");
++	if (!lstat(path->buf, &st)) {
++		strbuf_setlen(path, path->len - strlen("/.git"));
++		return 0;
++	}
++	strbuf_setlen(path, path->len - strlen("/.git"));
++
++	d = opendir(path->buf);
++	if (!d)
++		return 0;
++	setup_standard_excludes(&dir);
++
++	while (!ret && (de = readdir_skip_dot_and_dotdot(d)) != NULL) {
++		int dtype = DT_UNKNOWN;
++
++		strbuf_reset(&sub);
++		strbuf_addf(&sub, "%s/%s", path->buf, de->d_name);
++		if (lstat(sub.buf, &st))
++			continue;
++		if (S_ISDIR(st.st_mode)) {
++			ret = directory_holds_untracked(&sub, state);
++			continue;
++		}
++		if (state->istate &&
++		    index_file_exists(state->istate, sub.buf, sub.len, 0))
++			continue;
++		if (is_excluded(&dir, state->istate, sub.buf, &dtype))
++			continue;
++		ret = 1;
++	}
++
++	closedir(d);
++	dir_clear(&dir);
++	strbuf_release(&sub);
++	return ret;
++}
++
+ static void remove_subtree(struct strbuf *path)
+ {
+ 	DIR *dir = opendir(path->buf);
+@@ -573,6 +633,10 @@ int checkout_entry_ca(struct cache_entry *ce, struct conv_attrs *ca,
+ 			 */
+ 			if (state->clone && S_ISLNK(ce->ce_mode))
+ 				return 0;
++			if (!state->remove_untracked &&
++			    directory_holds_untracked(&path, state))
++				return error(_("cannot create file '%s': a directory with untracked files is in the way"),
++					     path.buf);
+ 			remove_subtree(&path);
+ 		} else if (unlink(path.buf))
+ 			return error_errno("unable to unlink old '%s'", path.buf);
+diff --git a/entry.h b/entry.h
+index ca3ed35..e7d0b3a 100644
+--- a/entry.h
++++ b/entry.h
+@@ -17,7 +17,9 @@ struct checkout {
+ 		 quiet:1,
+ 		 not_new:1,
+ 		 clone:1,
+-		 refresh_cache:1;
++		 refresh_cache:1,
++		 /* May replace a directory that holds untracked files */
++		 remove_untracked:1;
+ };
+ #define CHECKOUT_INIT { .base_dir = "" }
+ 
+diff --git a/t/t2070-restore.sh b/t/t2070-restore.sh
+index 2c222fb..790b90d 100755
+--- a/t/t2070-restore.sh
++++ b/t/t2070-restore.sh
+@@ -220,4 +220,19 @@ test_expect_success 'restore with merge options are incompatible with certain op
+ 	done
+ '
+ 
++test_expect_success 'restore does not remove a directory holding untracked files' '
++	test_create_repo restore-dir-in-the-way &&
++	(
++		cd restore-dir-in-the-way &&
++		test_commit one filler &&
++		rm filler &&
++		mkdir filler &&
++		echo keep >filler/untracked &&
++
++		test_must_fail git restore filler 2>err &&
++		test_grep "directory with untracked files" err &&
++		test_path_is_file filler/untracked
++	)
++'
++
+ test_done
+diff --git a/t/t7104-reset-hard.sh b/t/t7104-reset-hard.sh
+index acf145e..0721ac8 100755
+--- a/t/t7104-reset-hard.sh
++++ b/t/t7104-reset-hard.sh
+@@ -43,4 +43,19 @@ test_expect_success 'reset --hard did not corrupt index or cache-tree' '
+ 
+ '
+ 
++test_expect_success 'reset --hard still replaces a directory holding untracked files' '
++	test_create_repo reset-hard-dir &&
++	(
++		cd reset-hard-dir &&
++		test_commit one filler &&
++		rm filler &&
++		mkdir filler &&
++		echo gone >filler/untracked &&
++
++		git reset --hard &&
++		test_path_is_file filler &&
++		test_path_is_missing filler/untracked
++	)
++'
++
+ test_done
+diff --git a/t/t7201-co.sh b/t/t7201-co.sh
+index 3e9e047..4777d4a 100755
+--- a/t/t7201-co.sh
++++ b/t/t7201-co.sh
+@@ -900,4 +900,41 @@ test_expect_success 'tracking info copied with autoSetupMerge=inherit' '
+ 	test_cmp_config "" --default "" branch.main2.merge
+ '
+ 
++test_expect_success 'checkout of a path does not remove a directory holding untracked files' '
++	test_create_repo dir-in-the-way &&
++	(
++		cd dir-in-the-way &&
++		test_commit one filler &&
++		rm filler &&
++		mkdir filler &&
++		echo keep >filler/untracked &&
++
++		test_must_fail git checkout -- filler 2>err &&
++		test_grep "directory with untracked files" err &&
++		test_path_is_file filler/untracked &&
++
++		git checkout -f -- filler &&
++		test_path_is_file filler &&
++		test_path_is_missing filler/untracked
++	)
++'
++
++test_expect_success 'checkout of a path replaces a directory holding only ignored files' '
++	test_create_repo dir-with-ignored &&
++	(
++		cd dir-with-ignored &&
++		test_commit one filler &&
++		echo "filler/" >.gitignore &&
++		git add .gitignore &&
++		git commit -m ignore &&
++		rm filler &&
++		mkdir filler &&
++		echo build >filler/output &&
++
++		git checkout -- filler &&
++		test_path_is_file filler &&
++		test_path_is_missing filler/output
++	)
++'
++
+ test_done
+diff --git a/unpack-trees.c b/unpack-trees.c
+index 689b517..5f07aa6 100644
+--- a/unpack-trees.c
++++ b/unpack-trees.c
+@@ -484,6 +484,7 @@ static int check_updates(struct unpack_trees_options *o,
+ 	trace_performance_enter();
+ 	state.super_prefix = o->super_prefix;
+ 	state.force = 1;
++	state.remove_untracked = (o->reset == UNPACK_RESET_OVERWRITE_UNTRACKED);
+ 	state.quiet = 1;
+ 	state.refresh_cache = 1;
+ 	state.istate = istate;
+-- 
+2.34.1
+

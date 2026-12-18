@@ -1,0 +1,287 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>git deletes a folder of your files and exits 0</title>
+<meta name="description" content="A long-standing bug in git checkout: restoring a tracked file over a directory silently deletes everything inside it. Three commands to reproduce it, and a patch that makes git refuse instead.">
+<style>
+  :root {
+    --ink: #1b1a17;
+    --muted: #5d5a53;
+    --paper: #fbfaf7;
+    --rule: #ded8cc;
+    --code-bg: #f2efe8;
+    --accent: #8a2f1d;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  }
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    margin: 0;
+    background: var(--paper);
+    color: var(--ink);
+    font-family: "Iowan Old Style", "Palatino Linotype", Palatino, Georgia, serif;
+    font-size: 19px;
+    line-height: 1.65;
+  }
+  main { max-width: 40rem; margin: 0 auto; padding: 3.5rem 1.4rem 5rem; }
+  .kicker {
+    font-family: var(--mono);
+    font-size: 0.72rem;
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+    color: var(--accent);
+    margin: 0 0 1.2rem;
+  }
+  h1 {
+    font-size: 2.45rem;
+    line-height: 1.12;
+    letter-spacing: -0.015em;
+    margin: 0 0 1rem;
+    font-weight: 600;
+  }
+  .standfirst {
+    font-size: 1.24rem;
+    line-height: 1.5;
+    color: #33302a;
+    margin: 0 0 2.2rem;
+  }
+  h2 {
+    font-size: 1.32rem;
+    letter-spacing: -0.01em;
+    margin: 3rem 0 0.9rem;
+    padding-top: 1.4rem;
+    border-top: 1px solid var(--rule);
+  }
+  p { margin: 0 0 1.05rem; }
+  ul { margin: 0 0 1.1rem; padding-left: 1.2rem; }
+  li { margin-bottom: 0.5rem; }
+  a { color: var(--accent); text-decoration-thickness: 1px; text-underline-offset: 2px; }
+  code {
+    font-family: var(--mono);
+    font-size: 0.86em;
+    background: var(--code-bg);
+    padding: 0.1em 0.32em;
+    border-radius: 3px;
+  }
+  pre {
+    background: var(--code-bg);
+    border-left: 3px solid var(--accent);
+    padding: 0.9rem 1.05rem;
+    white-space: pre-wrap;
+    overflow-wrap: break-word;
+    font-size: 0.84rem;
+    line-height: 1.55;
+    margin: 0 0 1.3rem;
+    border-radius: 0 4px 4px 0;
+  }
+  pre code { background: none; padding: 0; font-size: 1em; }
+  .summary {
+    border: 1px solid var(--rule);
+    background: #f5f2ea;
+    padding: 1.1rem 1.2rem;
+    margin: 0 0 2.4rem;
+    border-radius: 4px;
+    font-size: 0.95rem;
+  }
+  .summary dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 0.35rem 1rem; }
+  .summary dt { font-family: var(--mono); font-size: 0.76rem; letter-spacing: 0.08em; text-transform: uppercase; color: var(--muted); padding-top: 0.2em; }
+  .summary dd { margin: 0; }
+  .links { list-style: none; padding: 0; }
+  .links li { margin-bottom: 0.85rem; }
+  .links .what { display: block; color: var(--muted); font-size: 0.92rem; }
+  footer { margin-top: 3.2rem; padding-top: 1.2rem; border-top: 1px solid var(--rule); color: var(--muted); font-size: 0.88rem; }
+  @media (max-width: 600px) {
+    pre code { font-size: 0.8rem; }
+  }
+  @media (max-width: 480px) {
+    body { font-size: 17.5px; }
+    h1 { font-size: 2rem; }
+    .standfirst { font-size: 1.12rem; }
+    .summary dl { grid-template-columns: 1fr; gap: 0.1rem; }
+    .summary dt { padding-top: 0.6rem; }
+  }
+</style>
+</head>
+<body>
+<main>
+  <p class="kicker">A bug in git, and a patch for it</p>
+
+  <h1>git deletes a folder of your files and exits 0</h1>
+
+  <p class="standfirst">You ask git to restore one tracked file. A folder of your
+  own work is sitting where that file belongs. git removes the folder, writes
+  the file, prints nothing, and reports success. The files inside are not in git,
+  so nothing can bring them back.</p>
+
+  <div class="summary">
+    <dl>
+      <dt>What breaks</dt>
+      <dd><code>git checkout -- &lt;path&gt;</code>, <code>git restore &lt;path&gt;</code>, <code>git stash push</code></dd>
+      <dt>What happens</dt>
+      <dd>A directory of untracked files is deleted, silently, exit status 0</dd>
+      <dt>What is lost</dt>
+      <dd>Files that were never added to git: no commit, no reflog, no recovery</dd>
+      <dt>The fix</dt>
+      <dd>A patch that makes the checkout stop and refuse, before removing anything</dd>
+    </dl>
+  </div>
+
+  <h2>What you do</h2>
+
+  <p>You have a project in git. One file in it is tracked. At some point that file
+  is deleted and a folder takes its name. This happens more easily than it sounds:
+  a build writes a directory where a file used to be, an editor saves a folder, an
+  archive unpacks into the name, or you simply move things around while tidying up.
+  Then you put your own files inside that folder, because it is a folder like any
+  other and nothing warns you.</p>
+
+  <p>Later you want the original file back. The tracked version is in the last
+  commit, so you ask for it:</p>
+
+  <pre><code>git checkout -- filler</code></pre>
+
+  <h2>What goes wrong</h2>
+
+  <p>git deletes the folder, and everything in it, and writes the tracked file in
+  its place. It prints nothing. It exits with status 0. As far as your shell, your
+  scripts and your build are concerned, nothing failed.</p>
+
+  <p>The files that were inside the folder were never added to git. They are not
+  in a commit, not in the index, not in the reflog, and not in git's object
+  database. There is nothing to restore from and nothing to notice in a diff. You
+  find out the next time you look for one of them, which can be days later, and by
+  then the command that did it is long gone from your scrollback.</p>
+
+  <p>This is the whole bug, in three commands, on any git:</p>
+
+  <pre><code>git init -q repo &amp;&amp; cd repo &amp;&amp; echo one &gt; filler &amp;&amp; git add filler &amp;&amp; git commit -qm one
+rm filler &amp;&amp; mkdir filler &amp;&amp; echo notes &gt; filler/notes.txt
+git checkout -- filler; cat filler/notes.txt</code></pre>
+
+  <p>The third line exits 0 and prints nothing. The <code>cat</code> that follows
+  fails, because the folder and the note inside it are gone. On git 2.34.1 the
+  reproduction script in the repository prints:</p>
+
+  <pre><code>LOST  filler/notes.txt is gone (checkout exited 0)</code></pre>
+
+  <h2>Why it survived review for years</h2>
+
+  <p>git decides what to do by comparing two lists: the index, which is the list
+  of files git is tracking, and the tree of the commit being checked out. The name
+  <code>filler</code> is in both, unchanged. From git's point of view nothing about
+  the tracked file moved, so the merge machinery has nothing to say about it. It
+  only marks the file as one that needs to be written.</p>
+
+  <p>The safety checks that do exist run somewhere else. git already knows how to
+  ask "is this directory safe to remove?" before it deletes one, and that check is
+  careful: it refuses to throw away files it did not put there. But it only runs
+  for paths that are <em>leaving</em> the index. This path never leaves the index.
+  It stays, and only its contents on disk change.</p>
+
+  <p>So the first and only piece of code that sees what is inside the folder is
+  the code that deletes it. That code has a single flag telling it whether the
+  caller has already decided the removal is fine, and every caller sets that flag:
+  a checkout from the index, a checkout from a commit, a reset, a stash. Each one
+  had its own good reason to force the write. None of them was thinking about a
+  directory that holds files git has never seen.</p>
+
+  <p>That is also why it survived: every individual step is correct on its own
+  terms, and the loss happens where two of them meet, in a path that no test
+  covered.</p>
+
+  <h2>How it was proved</h2>
+
+  <p>By making it happen, twice, and watching the difference.</p>
+
+  <ul>
+    <li>On an unmodified git, the three commands above destroy the file and exit
+    0. The reproduction script reports <code>LOST</code> and the exit status, so
+    the silent success is part of the output rather than something a reader has to
+    infer.</li>
+    <li>With the patch applied, the same commands leave the file alone and the
+    checkout stops with an error naming the path.</li>
+    <li>The new tests fail when the source change is reverted and the tests are
+    kept, so they test the fix and not the setup around it.</li>
+    <li>32 test suites covering checkout, reset, read-tree, merge, stash,
+    submodules and sparse checkout: 1060 tests, 0 failures. The patch applies to
+    a fresh clone of <code>2b8f67c</code> (git 2.98-rc2) and builds there.</li>
+  </ul>
+
+  <h2>What the fix does</h2>
+
+  <p>It gives the code that is about to delete a directory a way to look inside
+  first, and a second flag that means "even if it is not ours". The existing flag
+  keeps its meaning: overwrite what is in the way. The new one is only set by the
+  commands that are documented to discard untracked files.</p>
+
+  <p>Before removing a directory, it asks three questions about each file inside:</p>
+
+  <ul>
+    <li>Is it in the index? Then it belongs to the change being checked out, and
+    removing it is not a loss.</li>
+    <li>Is it ignored? Then it follows the same rule the merge machinery already
+    applies when it removes a directory.</li>
+    <li>Does the directory hold a <code>.git</code>? Then it is a submodule
+    worktree or a repository you made yourself, and removing it is the submodule
+    code's decision, not this one's.</li>
+  </ul>
+
+  <p>Anything else, and the checkout stops before touching the disk:</p>
+
+  <pre><code>error: cannot create file 'filler': a directory with untracked files is in the way</code></pre>
+
+  <p>Nothing is deleted first and regretted later. The refusal happens in the same
+  function that would have done the deleting, so it covers every way of reaching
+  it, not just one command.</p>
+
+  <h2>What it leaves alone, on purpose</h2>
+
+  <p>Three commands are documented to throw away untracked files that are in the
+  way, and people rely on that. The patch does not change them:
+  <code>git reset --hard</code>, <code>git checkout -f</code>, and
+  <code>git checkout-index -f</code>.</p>
+
+  <p>Two more cases lose the same files and are deliberately not fixed:</p>
+
+  <ul>
+    <li><code>git checkout &lt;commit&gt; -- &lt;path&gt;</code> still replaces the
+    directory wholesale. It reads the commit's tree into the index before it
+    writes the file, so by the time the file is written the old index entries
+    inside the directory are gone and its contents can no longer be told apart
+    from tracked ones. Making that safe means carrying the pre-checkout index into
+    the function that writes files, which is a design change rather than a fix.</li>
+    <li><code>git stash push</code> still loses them, because it runs
+    <code>reset --hard</code> internally. A version that protects the directory was
+    built and works, but it breaks a test that asserts today's behaviour, so
+    whether stash should stop and report instead of cleaning the tree is a
+    decision for the maintainers, not something to change quietly.</li>
+  </ul>
+
+  <p>None of this has been sent anywhere. There is no pull request, no
+  mailing-list post, and no message to a maintainer. The patch is here to be
+  read, run and argued with.</p>
+
+  <h2>The code</h2>
+
+  <ul class="links">
+    <li><a href="https://github.com/Akgmiz/git-checkout-untracked-directory">The repository</a>
+      <span class="what">Patch, reproduction script, reasoning and README, in one place.</span></li>
+    <li><a href="https://github.com/Akgmiz/git-checkout-untracked-directory/blob/main/0001-checkout-do-not-delete-a-directory-that-holds-untracked-files.patch">The patch</a>
+      <span class="what">Applies to 2b8f67c, git 2.98-rc2. One new flag, one directory walk, three callers.</span></li>
+    <li><a href="https://github.com/Akgmiz/git-checkout-untracked-directory/blob/main/repro.sh">The reproduction script</a>
+      <span class="what">Run it against any git: <code>sh repro.sh /path/to/git</code>. Prints LOST or KEPT and the exit status.</span></li>
+    <li><a href="https://github.com/Akgmiz/git-checkout-untracked-directory/blob/main/reasoning.md">The reasoning</a>
+      <span class="what">Where the fix belongs, which alternatives were rejected and why, and what counts as safe to remove.</span></li>
+    <li><a href="https://github.com/Akgmiz/git-checkout-untracked-directory/blob/main/README.md">The README</a>
+      <span class="what">The short version, for someone who knows git and wants the commands.</span></li>
+  </ul>
+
+  <footer>
+    The patch is a diff against git and carries git's licence, GPL-2.0. Written
+    and tested on 18 December 2026 against git 2.98-rc2.
+  </footer>
+</main>
+</body>
+</html>
